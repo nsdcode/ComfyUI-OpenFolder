@@ -25,6 +25,17 @@ WEB_DIRECTORY = "./web"
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
 
+_DEBUG_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug.log")
+
+
+def _debug(msg):
+    """Пишет каждый запрос/результат в debug.log рядом с расширением."""
+    try:
+        with open(_DEBUG_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
+
 # Директории, внутри которых разрешено искать файлы
 _base_dirs_cache = None
 
@@ -138,27 +149,84 @@ _UUID_RE = re.compile(
 )
 
 
-async def _find_by_uuid_asset(asset_id, roots):
-    """Uuid из панели «Медиафайлы» (режим --enable-assets).
+_assets_list_cache = None  # (timestamp, items)
 
-    Спрашиваем собственный API /api/assets/<id>: получаем имя файла
-    (и, если есть, job_id) и разрешаем путь по имени/истории.
-    """
+
+async def _assets_list(port):
+    """Список ассетов /api/assets?limit=1000, кеш на 10 секунд."""
+    global _assets_list_cache
+    now = time.time()
+    if _assets_list_cache and now - _assets_list_cache[0] < 10:
+        return _assets_list_cache[1]
     import aiohttp
 
     try:
-        port = getattr(PromptServer.instance, "port", None) or 8188
+        # limit>200 сервер отвергает (400); список приходит от свежих к старым,
+        # нужные записи всегда в первых 200
+        url = f"http://127.0.0.1:{port}/api/assets?limit=200"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                url, timeout=aiohttp.ClientTimeout(total=10)
+            ) as resp:
+                if resp.status != 200:
+                    return []
+                data = await resp.json()
+    except Exception as e:
+        print(f"[ComfyUI-OpenFolder] assets list fetch failed: {e}")
+        return []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("items") or data.get("assets") or []
+    else:
+        items = []
+    _assets_list_cache = (now, items)
+    return items
+
+
+async def _find_by_uuid_asset(asset_id, roots):
+    """Uuid из панели «Медиафайлы» (режим --enable-assets).
+
+    Сначала спрашиваем /api/assets/<id>. Если он отвечает 404 — id может
+    быть job/prompt-идентификатором карточки (так отдаёт панель для свежих
+    ассетов): тогда ищем запись в списке /api/assets по id/job_id/prompt_id
+    и берём из неё готовый metadata.file_path или имя файла.
+    """
+    import aiohttp
+
+    port = getattr(PromptServer.instance, "port", None) or 8188
+
+    data = None
+    try:
         url = f"http://127.0.0.1:{port}/api/assets/{asset_id}"
         async with aiohttp.ClientSession() as session:
             async with session.get(
                 url, timeout=aiohttp.ClientTimeout(total=5)
             ) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
+                if resp.status == 200:
+                    data = await resp.json()
     except Exception as e:
         print(f"[ComfyUI-OpenFolder] assets api lookup failed: {e}")
+
+    if data is None:
+        for entry in await _assets_list(port):
+            if not isinstance(entry, dict):
+                continue
+            if asset_id in (
+                entry.get("id"),
+                entry.get("job_id"),
+                entry.get("prompt_id"),
+            ):
+                data = entry
+                break
+
+    if data is None:
         return None
+
+    # в списке лежит готовый абсолютный путь — используем напрямую
+    file_path = ((data.get("metadata") or {}).get("file_path") or "").strip()
+    if file_path and _is_under(file_path, roots) and os.path.exists(file_path):
+        return file_path
 
     job_id = (data.get("job_id") or data.get("prompt_id") or "").strip()
     if job_id:
@@ -255,19 +323,27 @@ async def openfolder_action(request):
     ftype = (data.get("type") or "").strip()
     asset_id = (data.get("asset_id") or "").strip()
 
+    _debug(f"action={action} filename={filename!r} subfolder={subfolder!r} "
+           f"type={ftype!r} asset_id={asset_id!r}")
+
     path = await _resolve_path(filename, subfolder, ftype, asset_id)
 
     if not path or not os.path.exists(path):
+        _debug(f"  -> 404 not found: {filename or asset_id}")
         return _json_response(
             {"ok": False, "error": f"file not found: {filename or asset_id}"}
         , 404)
+
+    _debug(f"  -> resolved: {path}")
 
     if action == "copy":
         return _json_response({"ok": True, "path": path})
 
     try:
         _open_in_explorer(path, reveal=(action == "reveal"))
+        _debug(f"  -> explorer launched for {path}")
     except Exception as e:
+        _debug(f"  -> explorer launch FAILED: {e}")
         return _json_response({"ok": False, "error": str(e)}, 500)
 
     return _json_response({"ok": True, "path": path})
@@ -282,6 +358,9 @@ async def openfolder_content(request):
     subfolder = (request.query.get("subfolder") or "").strip()
     ftype = (request.query.get("type") or "").strip()
     asset_id = (request.query.get("asset_id") or "").strip()
+
+    _debug(f"content filename={filename!r} subfolder={subfolder!r} "
+           f"type={ftype!r} asset_id={asset_id!r}")
 
     path = await _resolve_path(filename, subfolder, ftype, asset_id)
 

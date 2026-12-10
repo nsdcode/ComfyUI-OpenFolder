@@ -114,11 +114,56 @@
       .then((res) => {
         if (!res.ok) {
           console.warn("[ComfyUI-OpenFolder] сервер ответил ошибкой:", res);
+          showToast(
+            "OpenFolder: файл не найден на диске" +
+              (res.error ? " (" + res.error + ")" : ""),
+            true
+          );
           return;
         }
-        if (action === "copy" && res.path) copyText(res.path);
+        if (action === "copy" && res.path) {
+          copyText(res.path);
+          showToast("OpenFolder: путь скопирован в буфер обмена", false);
+        }
       })
-      .catch((err) => console.warn("[ComfyUI-OpenFolder] ошибка запроса:", err));
+      .catch((err) => {
+        console.warn("[ComfyUI-OpenFolder] ошибка запроса:", err);
+        showToast("OpenFolder: сервер не ответил (" + err + ")", true);
+      });
+  }
+
+  // --- уведомления -------------------------------------------------------------
+  // Маленький собственный тост (без зависимостей от внутреннего API фронтенда):
+  // показываем результат, чтобы «молчаливый» сбой больше не выглядел зависанием.
+
+  function showToast(msg, isError) {
+    try {
+      let host = document.getElementById("of-toast-host");
+      if (!host) {
+        host = document.createElement("div");
+        host.id = "of-toast-host";
+        host.style.cssText =
+          "position:fixed;right:16px;bottom:16px;z-index:100000;" +
+          "display:flex;flex-direction:column;gap:8px;pointer-events:none;";
+        document.body.appendChild(host);
+      }
+      const el = document.createElement("div");
+      el.textContent = msg;
+      el.style.cssText =
+        "max-width:380px;padding:10px 14px;border-radius:8px;font-size:13px;" +
+        "color:#fff;background:" + (isError ? "#8e2a2a" : "#2f3437") + ";" +
+        "box-shadow:0 4px 12px rgba(0,0,0,.45);opacity:0;transition:opacity .2s;";
+      host.appendChild(el);
+      requestAnimationFrame(() => {
+        el.style.opacity = "1";
+      });
+      setTimeout(() => {
+        el.style.opacity = "0";
+        setTimeout(() => el.remove(), 300);
+      }, 4000);
+    } catch (_) {
+      /* тосты не должны ломать логику */
+    }
   }
 
   function copyText(text) {
@@ -165,7 +210,11 @@
         const mime = blob.type || "application/octet-stream";
         return navigator.clipboard.write([new ClipboardItem({ [mime]: blob })]);
       })
-      .catch((err) => console.warn("[ComfyUI-OpenFolder] не удалось скопировать файл:", err));
+      .then(() => showToast("OpenFolder: файл скопирован в буфер обмена", false))
+      .catch((err) => {
+        console.warn("[ComfyUI-OpenFolder] не удалось скопировать файл:", err);
+        showToast("OpenFolder: не удалось скопировать файл (" + err + ")", true);
+      });
   }
 
   function closeMenu(menuEl) {
