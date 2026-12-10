@@ -98,10 +98,13 @@
     return el;
   }
 
-  function callAction(action) {
-    if (!pending) return;
-    const { assetId, filename } = pending;
-    pending = null;
+  // Цель (assetId/filename) передаётся явно: она сохранена в самом меню при
+  // инжекции. Раньше здесь читался глобальный `pending`, который наблюдатель
+  // мутаций обнулял через PENDING_TTL — клик позже 1.5 с после правого клика
+  // молча ничего не делал (баг 2026-12-10, вечер).
+  function callAction(action, target) {
+    if (!target) return;
+    const { assetId, filename } = target;
     fetch(ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -143,10 +146,8 @@
 
   // Копирует сам файл в буфер обмена (для вставки в другие приложения).
   // Файл забирается с нашего бэкенда и кладётся через ClipboardItem.
-  function copyFileAction() {
-    if (!pending) return;
-    const target = pending;
-    pending = null;
+  function copyFileAction(target) {
+    if (!target) return;
 
     const params = new URLSearchParams();
     if (target.assetId) params.set("asset_id", target.assetId);
@@ -174,7 +175,10 @@
     );
   }
 
-  function injectIntoMenu(menuEl) {
+  function injectIntoMenu(menuEl, target) {
+    // Цель храним в самом элементе меню: переживает любые задержки и
+    // обновляется при каждом открытии (reka-ui может переиспользовать элемент).
+    if (target) menuEl._ofTarget = target;
     if (menuEl.dataset.ofInjected) return;
     menuEl.dataset.ofInjected = "1";
 
@@ -183,19 +187,19 @@
     // пункт «Открыть папку» не нужен (решение пользователя, 2026-12-10).
     menuEl.appendChild(
       makeItem("Открыть в Проводнике", FOLDER_SVG, () => {
-        callAction("reveal");
+        callAction("reveal", menuEl._ofTarget);
         closeMenu(menuEl);
       })
     );
     menuEl.appendChild(
       makeItem("Копировать путь", COPY_SVG, () => {
-        callAction("copy");
+        callAction("copy", menuEl._ofTarget);
         closeMenu(menuEl);
       })
     );
     menuEl.appendChild(
       makeItem("Копировать файл в буфер обмена", COPY_FILE_SVG, () => {
-        copyFileAction();
+        copyFileAction(menuEl._ofTarget);
         closeMenu(menuEl);
       })
     );
@@ -215,8 +219,9 @@
             ? [node]
             : Array.from(node.querySelectorAll?.('[role="menu"]') || []);
         for (const menu of menus) {
-          // инъектим только меню, открывшееся после нашего правого клика
-          if (!menu.dataset.ofInjected) injectIntoMenu(menu);
+          // инъектим только меню, открывшееся после нашего правого клика;
+          // цель кладём в элемент меню, чтобы клик работал в любой момент
+          injectIntoMenu(menu, { ...pending });
         }
       }
     }
